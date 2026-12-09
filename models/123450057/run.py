@@ -13,7 +13,6 @@ import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
-import json
 
 AKAR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(AKAR))
@@ -21,44 +20,70 @@ sys.path.insert(0, str(AKAR))
 from src.protokol import data
 
 NIM = Path(__file__).resolve().parent.name
-JALUR = "ae"
 
 
 class Autoencoder(nn.Module):
-    def __init__(self, jumlah_fitur):
+    def __init__(self, jumlah_fitur, latent_dim=8, dropout=0.0):
         super().__init__()
 
-        self.encoder = nn.Sequential(
+        lapisan_encoder = [
             nn.Linear(jumlah_fitur, 32),
             nn.ReLU(),
-            nn.Linear(32, 8),
-            nn.ReLU()
-        )
+        ]
+
+        if dropout > 0:
+            lapisan_encoder.append(nn.Dropout(dropout))
+
+        lapisan_encoder.extend([
+            nn.Linear(32, latent_dim),
+            nn.ReLU(),
+        ])
+
+        self.encoder = nn.Sequential(*lapisan_encoder)
 
         self.decoder = nn.Sequential(
-            nn.Linear(8, 32),
+            nn.Linear(latent_dim, 32),
             nn.ReLU(),
-            nn.Linear(32, jumlah_fitur)
+            nn.Linear(32, jumlah_fitur),
         )
 
     def forward(self, x):
         fitur = self.encoder(x)
-        rekonstruksi = self.decoder(fitur)
-        return rekonstruksi
+        return self.decoder(fitur)
 
 
 class Penaksir(nn.Module):
-    def __init__(self, jumlah_kelas):
+    def __init__(self, latent_dim, jumlah_kelas):
         super().__init__()
-        self.layer = nn.Linear(8, jumlah_kelas)
+        self.layer = nn.Linear(latent_dim, jumlah_kelas)
 
     def forward(self, x):
         return self.layer(x)
 
 
-def latih_dan_prediksi(seed):
+KONFIGURASI = {
+    "baseline": {
+        "latent_dim": 8,
+        "dropout": 0.0,
+    },
+    "dropout": {
+        "latent_dim": 8,
+        "dropout": 0.2,
+    },
+    "latent16": {
+        "latent_dim": 16,
+        "dropout": 0.0,
+    },
+}
+
+
+def latih_dan_prediksi(seed, variant):
     torch.manual_seed(seed)
     np.random.seed(seed)
+
+    config = KONFIGURASI[variant]
+    latent_dim = config["latent_dim"]
+    dropout = config["dropout"]
 
     Xtr, ytr, Xva, _, _, _ = data.muat()
 
@@ -72,20 +97,34 @@ def latih_dan_prediksi(seed):
 
     jumlah_kelas = len(np.unique(ytr))
 
-    model_ae = Autoencoder(Xtr.shape[1])
-    optimizer_ae = torch.optim.Adam(model_ae.parameters(), lr=0.001)
+    model_ae = Autoencoder(
+        jumlah_fitur=Xtr.shape[1],
+        latent_dim=latent_dim,
+        dropout=dropout,
+    )
+
+    optimizer_ae = torch.optim.Adam(
+        model_ae.parameters(),
+        lr=0.001,
+    )
+
     loss_rekonstruksi = nn.MSELoss()
 
     loader = DataLoader(
         TensorDataset(X_train),
         batch_size=32,
-        shuffle=True
+        shuffle=True,
     )
+
+    print(f"\nEksperimen: {variant}")
+    print(f"Seed: {seed}")
+    print(f"Latent dimension: {latent_dim}")
+    print(f"Dropout: {dropout}")
 
     model_ae.train()
 
     for epoch in range(30):
-        total_loss = 0
+        total_loss = 0.0
 
         for (batch,) in loader:
             optimizer_ae.zero_grad()
@@ -98,19 +137,28 @@ def latih_dan_prediksi(seed):
 
             total_loss += loss.item()
 
+        rata_loss = total_loss / len(loader)
+
         print(
-            f"AE Epoch {epoch + 1}/30 - "
-            f"Loss: {total_loss / len(loader):.6f}"
+            f"AE Epoch {epoch + 1}/30 "
+            f"- Loss: {rata_loss:.6f}"
         )
+
+    # Ekstraksi fitur laten
+    model_ae.eval()
 
     with torch.no_grad():
         fitur_train = model_ae.encoder(X_train)
         fitur_val = model_ae.encoder(X_validasi)
 
-    model_penaksir = Penaksir(jumlah_kelas)
+    # Klasifikasi menggunakan fitur laten
+    model_penaksir = Penaksir(latent_dim, jumlah_kelas)
+
     optimizer_penaksir = torch.optim.Adam(
-        model_penaksir.parameters(), lr=0.001
+        model_penaksir.parameters(),
+        lr=0.001,
     )
+
     loss_klasifikasi = nn.CrossEntropyLoss()
 
     model_penaksir.train()
@@ -127,34 +175,67 @@ def latih_dan_prediksi(seed):
     model_penaksir.eval()
 
     with torch.no_grad():
-        pred_val = model_penaksir(fitur_val).argmax(dim=1).numpy()
+        pred_val = (
+            model_penaksir(fitur_val)
+            .argmax(dim=1)
+            .numpy()
+        )
 
     return model_ae, model_penaksir, pred_val
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--perangkat", default="cpu laptop")
+
+    parser.add_argument(
+        "--seed",
+        type=int,
+        required=True,
+    )
+
+    parser.add_argument(
+        "--variant",
+        choices=KONFIGURASI.keys(),
+        required=True,
+    )
+
+    parser.add_argument(
+        "--perangkat",
+        default="cpu laptop",
+    )
+
     args = parser.parse_args()
 
     waktu_mulai = time.time()
 
-    model_ae, model_penaksir, pred_val = latih_dan_prediksi(args.seed)
+    model_ae, model_penaksir, pred_val = latih_dan_prediksi(
+        args.seed,
+        args.variant,
+    )
 
     durasi = time.time() - waktu_mulai
 
-    out = AKAR / "results" / NIM
+    nama_eksperimen = f"ae_{args.variant}_seed_{args.seed}"
+
+    out = AKAR / "results" / NIM / nama_eksperimen
     out.mkdir(parents=True, exist_ok=True)
 
-    np.save(out / "pred_val.npy", pred_val)
+    file_prediksi = out / "pred_val.npy"
+    file_model = out / "model_ae.pt"
+    file_metrics = out / "metrics.json"
+
+    np.save(file_prediksi, pred_val)
 
     torch.save(
         {
             "autoencoder": model_ae.state_dict(),
-            "penaksir": model_penaksir.state_dict()
+            "penaksir": model_penaksir.state_dict(),
+            "variant": args.variant,
+            "seed": args.seed,
+            "latent_dim": KONFIGURASI[args.variant]["latent_dim"],
+            "dropout": KONFIGURASI[args.variant]["dropout"],
         },
-        out / "model_ae.pt"
+        file_model,
     )
 
     perintah = [
@@ -162,14 +243,22 @@ def main():
         "-m",
         "src.common.evaluate",
         "--nim", NIM,
-        "--model", JALUR,
+        "--model", "ae",
         "--seed", str(args.seed),
-        "--pred-val", str(out / "pred_val.npy"),
+        "--pred-val", str(file_prediksi),
         "--durasi", f"{durasi:.2f}",
-        "--perangkat", args.perangkat
+        "--perangkat", args.perangkat,
+        "--out", str(file_metrics),
     ]
 
-    subprocess.run(perintah, check=True, cwd=AKAR)
+    subprocess.run(
+        perintah,
+        check=True,
+        cwd=AKAR,
+    )
+
+    print(f"\nHasil tersimpan di: {out.relative_to(AKAR)}")
+
 
 if __name__ == "__main__":
     main()
